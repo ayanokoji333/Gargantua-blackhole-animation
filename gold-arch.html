@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<title>Black Hole — Gold Arch</title>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box}
+  html,body{width:100%;height:100%;background:#000;overflow:hidden}
+  canvas{display:block;width:100vw;height:100vh}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+const VS = `attribute vec2 pos;void main(){gl_Position=vec4(pos,0.,1.);}`;
+
+const FS = `precision highp float;
+uniform vec2 iRes;
+uniform float iTime;
+
+const float PI = 3.14159265359;
+const float RS = 0.16;
+const float CAM_DIST = 7.2;
+const float CAM_ELEV = 0.14;
+const float CAM_AZ_BASE = 1.18 * 3.14159265359;
+const float CAM_AZ_SPEED = 0.06;
+const float FOV = 1.10;
+const float EXPOSURE = 2.6;
+
+float h21(vec2 p){return fract(sin(dot(p,vec2(12.9898,78.233)))*43758.5453);}
+float h31(vec3 p){return fract(sin(dot(p,vec3(127.1,311.7,74.7)))*43758.5453);}
+
+float vnoise2(vec2 p){
+  vec2 i=floor(p);
+  vec2 f=fract(p);
+  float a=h21(i),b=h21(i+vec2(1,0)),c=h21(i+vec2(0,1)),d=h21(i+vec2(1,1));
+  float u=f.x*f.x*(3.-2.*f.x),v=f.y*f.y*(3.-2.*f.y);
+  return mix(mix(a,b,u),mix(c,d,u),v);
+}
+
+float vnoise3(vec3 p){
+  vec3 i=floor(p);
+  vec3 f=fract(p);
+  float u=f.x*f.x*(3.-2.*f.x),v=f.y*f.y*(3.-2.*f.y),w=f.z*f.z*(3.-2.*f.z);
+  float a=h31(i),b=h31(i+vec3(1,0,0)),c=h31(i+vec3(0,1,0)),d=h31(i+vec3(1,1,0));
+  float e=h31(i+vec3(0,0,1)),f2=h31(i+vec3(1,0,1)),g=h31(i+vec3(0,1,1)),h=h31(i+vec3(1,1,1));
+  float ab=mix(a,b,u),cd=mix(c,d,u),ef=mix(e,f2,u),gh=mix(g,h,u);
+  float abcd=mix(ab,cd,v),efgh=mix(ef,gh,v);
+  return mix(abcd,efgh,w);
+}
+
+float fbm2(vec2 p,int oct){
+  float r=0.,a=1.,f=1.,m=0.;
+  for(int i=0;i<8;i++){if(i>=oct)break;r+=vnoise2(p*f)*a;m+=a;f*=2.;a*=0.5;}
+  return r/m;
+}
+
+float fbm3(vec3 p,int oct){
+  float r=0.,a=1.,f=1.,m=0.;
+  for(int i=0;i<8;i++){if(i>=oct)break;r+=vnoise3(p*f)*a;m+=a;f*=2.;a*=0.5;}
+  return r/m;
+}
+
+vec3 goldCol(float heat){
+  heat=clamp(heat,0.,1.);
+  vec3 outerAmber=vec3(0.25,0.06,0.);
+  vec3 midOrange=vec3(0.90,0.32,0.01);
+  vec3 brightGold=vec3(1.0,0.72,0.12);
+  vec3 coreWhite=vec3(1.0,0.95,0.75);
+  
+  if(heat<0.33)return mix(outerAmber,midOrange,heat/0.33);
+  else if(heat<0.66)return mix(midOrange,brightGold,(heat-0.33)/0.33);
+  else return mix(brightGold,coreWhite,(heat-0.66)/0.34);
+}
+
+vec3 aces(vec3 c){
+  float a=2.51,b=0.03,d=2.43,e=0.59,f=0.14;
+  return clamp((c*(a*c+b))/(c*(d*c+e)+f),0.,1.);
+}
+
+mat3 camMat(vec3 ro,vec3 ta,float roll){
+  vec3 fwd=normalize(ta-ro);
+  vec3 rt=normalize(cross(fwd,vec3(sin(roll),cos(roll),0)));
+  vec3 up=cross(rt,fwd);
+  return mat3(rt,up,fwd);
+}
+
+vec4 diskAt(float r,float phi,float t,float rs){
+  float r_in=rs*1.55,r_out=rs*9.8;
+  if(r<r_in||r>r_out)return vec4(0);
+  
+  float rot=atan(phi);
+  float turbulence=fbm3(vec3(r*0.5,phi*2.,t*0.05),3);
+  
+  float lines=pow(sin((r/rs)*80.+rot*3.-t*1.5)*0.5+0.5,6.);
+  float lines2=pow(sin((r/rs)*140.+rot*5.-t*2.1)*0.5+0.5,8.)*0.5;
+  float lines3=pow(sin((r/rs)*220.+rot*2.-t*1.1)*0.5+0.5,10.)*0.25;
+  float streamer=(lines+lines2+lines3)*turbulence;
+  
+  float heat=1.-clamp(r/r_out,0.,1.);
+  vec3 col=goldCol(heat);
+  
+  float v=sqrt(rs/(2.*r));
+  float gamma=1./sqrt(max(0.01,1.-v*v));
+  float beam=pow(gamma,3.5);
+  
+  float radFall=smoothstep(r_out,r_in,r)*smoothstep(r_in-0.5*rs,r_in,r);
+  float bright=(streamer*1.8+0.5)*beam*radFall;
+  col*=bright;
+  
+  return vec4(col,radFall);
+}
+
+void main(){
+  vec2 uv=gl_FragCoord.xy/iRes.xy;
+  float t=iTime;
+  float rs=RS;
+  
+  float az=t*CAM_AZ_SPEED+CAM_AZ_BASE;
+  float elev=CAM_ELEV;
+  float cd=rs*CAM_DIST;
+  
+  vec3 ro=vec3(cd*cos(az)*cos(elev*PI),cd*sin(elev*PI),cd*sin(az)*cos(elev*PI));
+  vec3 ta=vec3(0.,-rs*0.1,0.);
+  float roll=sin(t*0.05)*0.04;
+  
+  mat3 cam=camMat(ro,ta,roll);
+  vec2 p=(uv*2.-1.);
+  p.x*=iRes.x/iRes.y;
+  p/=FOV;
+  vec3 rd=cam*normalize(vec3(p,1));
+  
+  float b=dot(rd,ro);
+  float disc=b*b-(dot(ro,ro)-rs*rs);
+  bool hit=(disc>0.&&-b-sqrt(disc)>0.01);
+  float t_hit=hit?-b-sqrt(disc):1e9;
+  
+  vec3 col=vec3(0.);
+  float topAmb=max(0.,uv.y*2.-1.5);
+  col+=vec3(0.04,0.01,0.)*topAmb*topAmb;
+  
+  if(rd.y>0.001){
+    float t_plane=-ro.y/rd.y;
+    if(t_plane>0.01&&t_plane<t_hit){
+      vec3 hp=ro+rd*t_plane;
+      float rr=length(hp.xz);
+      float phi=atan(hp.z,hp.x);
+      float t_disk=length(hp-ro);
+      float perspFade=pow(max(0.,1.-t_disk/30.),0.5);
+      vec4 dk=diskAt(rr,phi,t,rs);
+      col=mix(col,dk.rgb,dk.w*perspFade);
+    }
+  }
+  
+  if(abs(rd.y)<0.2){
+    float t_plane=abs(ro.y)>0.001?-ro.y/rd.y:1e9;
+    if(t_plane>0.01){
+      vec3 hp=ro+rd*t_plane;
+      float rr=length(hp.xz);
+      float phi=atan(hp.z,hp.x);
+      
+      float dr=abs(rr-rs*1.5);
+      float wG=exp(-dr*dr/(rs*rs*0.00048))*8.;
+      float tG=exp(-dr*dr/(rs*rs*0.0000065))*24.;
+      vec3 ringCol=goldCol(0.95);
+      col+=ringCol*(wG+tG)*0.4;
+    }
+  }
+  
+  vec2 screenPos=uv*2.-1.;
+  screenPos.x*=iRes.x/iRes.y;
+  float ax=rs*0.5,ay=rs*0.35;
+  float archDist=1e9;
+  
+  for(int i=0;i<80;i++){
+    float ang=PI*float(i)/79.;
+    vec2 ap=vec2(ax*cos(ang)*1.1,ay*sin(ang)*0.72+RS*0.05);
+    float shimmer=sin(ang*3.+t*0.8)*0.012;
+    ap.y+=shimmer;
+    archDist=min(archDist,length(screenPos-ap));
+  }
+  
+  for(int j=0;j<5;j++){
+    float scale=1.+float(j)*0.055;
+    float subAx=ax*scale,subAy=ay*scale;
+    float subArchDist=1e9;
+    for(int i=0;i<40;i++){
+      float ang=PI*float(i)/39.;
+      vec2 ap=vec2(subAx*cos(ang)*1.1,subAy*sin(ang)*0.72+RS*0.05);
+      float shimmer=sin(ang*3.+t*0.8)*0.012;
+      ap.y+=shimmer;
+      subArchDist=min(subArchDist,length(screenPos-ap));
+    }
+    float subDim=1./pow(float(j)+1.,1.5);
+    float archW=exp(-subArchDist*subArchDist/(rs*rs*0.0018))*1.2*subDim;
+    float archS=exp(-subArchDist*subArchDist/(rs*rs*0.000045))*3.5*subDim;
+    vec3 archCol=goldCol(0.85+float(j)*0.02);
+    col+=archCol*(archW+archS)*0.5;
+  }
+  
+  float archW=exp(-archDist*archDist/(rs*rs*0.0018))*1.2;
+  float archS=exp(-archDist*archDist/(rs*rs*0.000045))*3.5;
+  col+=goldCol(0.9)*(archW+archS);
+  
+  if(abs(rd.y)<0.2){
+    float t_plane=abs(ro.y)>0.001?-ro.y/rd.y:1e9;
+    if(t_plane>0.01){
+      vec3 hp=ro+rd*t_plane;
+      float rr=length(hp.xz);
+      vec3 hotPos=vec3(0.,-rs*0.04,0.);
+      float hd=length(hp-hotPos);
+      float hot1=exp(-hd*hd/(rs*rs*0.0015))*5.;
+      float hot2=exp(-hd*hd/(rs*rs*0.00008))*18.;
+      float hotGlowW=exp(-hd*hd/(rs*rs*0.08))*0.8;
+      col+=vec3(1.,0.96,0.75)*(hot1+hot2);
+      col+=goldCol(0.8)*hotGlowW;
+    }
+  }
+  
+  float angToBH=acos(clamp(dot(normalize(rd),-normalize(ro)),0.,1.));
+  float shadowAng=asin(clamp(rs*sqrt(27.)*0.5/length(ro),0.,0.9999));
+  float edge=smoothstep(shadowAng*0.97,shadowAng,angToBH);
+  col=mix(vec3(0.),col,1.-edge);
+  
+  col*=EXPOSURE;
+  col=aces(col);
+  col=pow(col,vec3(1./2.2));
+  
+  vec2 vigUV=uv*2.-1.;
+  float v=1.-pow(length(vigUV*1.6),2.2)*0.7;
+  col*=v;
+  
+  gl_FragColor=vec4(col,1.);
+}`;
+
+const canvas=document.getElementById('c');
+const dpr=window.devicePixelRatio||1;
+const W=canvas.width=Math.floor(window.innerWidth*dpr);
+const H=canvas.height=Math.floor(window.innerHeight*dpr);
+const gl=canvas.getContext('webgl2',{antialias:false,preserveDrawingBuffer:false,powerPreference:'high-performance',failIfMajorPerformanceCaveat:false})||canvas.getContext('webgl',{antialias:false,powerPreference:'high-performance'});
+gl.viewport(0,0,W,H);
+
+if(!gl){alert('WebGL not supported');throw new Error('WebGL context failed');}
+
+function mkShader(type,src){
+  const s=gl.createShader(type);
+  gl.shaderSource(s,src);
+  gl.compileShader(s);
+  if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+
+const prog=gl.createProgram();
+gl.attachShader(prog,mkShader(gl.VERTEX_SHADER,VS));
+gl.attachShader(prog,mkShader(gl.FRAGMENT_SHADER,FS));
+gl.linkProgram(prog);
+if(!gl.getProgramParameter(prog,gl.LINK_STATUS))throw new Error(gl.getProgramInfoLog(prog));
+gl.useProgram(prog);
+
+const buf=gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER,buf);
+gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,1,1]),gl.STATIC_DRAW);
+const aPos=gl.getAttribLocation(prog,'pos');
+gl.enableVertexAttribArray(aPos);
+gl.vertexAttribPointer(aPos,2,gl.FLOAT,false,0,0);
+
+const uRes=gl.getUniformLocation(prog,'iRes');
+const uTime=gl.getUniformLocation(prog,'iTime');
+gl.uniform2f(uRes,W,H);
+
+const t0=performance.now();
+(function frame(){
+  gl.uniform1f(uTime,(performance.now()-t0)/1000.);
+  gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
+  requestAnimationFrame(frame);
+})();
+
+window.addEventListener('resize',()=>{
+  const dpr=window.devicePixelRatio||1;
+  canvas.width=Math.floor(window.innerWidth*dpr);
+  canvas.height=Math.floor(window.innerHeight*dpr);
+  gl.viewport(0,0,canvas.width,canvas.height);
+  gl.uniform2f(uRes,canvas.width,canvas.height);
+});
+</script>
+</body>
+</html>

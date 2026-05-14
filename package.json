@@ -1,0 +1,34 @@
+{
+  "name": "black-hole-animation",
+  "displayName": "Black Hole Animation",
+  "description": "A real-time physics-inspired black hole animation rendered in VS Code",
+  "version": "0.0.1",
+  "engines": {
+    "vscode": "^1.60.0"
+  },
+  "categories": [
+    "Visualization"
+  ],
+  "activationEvents": [
+    "onCommand:black-hole-animation.show"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "black-hole-animation.show",
+        "title": "Show Black Hole Animation"
+      }
+    ]
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./"
+  },
+  "devDependencies": {
+    "@types/vscode": "^1.60.0",
+    "@types/node": "^16.0.0",
+    "typescript": "^4.3.0"
+  }
+}

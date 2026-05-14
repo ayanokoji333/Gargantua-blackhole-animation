@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<title>Gargantua — Kerr Black Hole</title>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box}
+  html,body{width:100%;height:100%;background:#000;overflow:hidden}
+  canvas{display:block;width:100vw;height:100vh}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+const VS = `attribute vec2 pos;void main(){gl_Position=vec4(pos,0.,1.);}`;
+
+const FS = `precision highp float;
+uniform vec2 iRes;
+uniform float iTime;
+
+const float PI = 3.14159265359;
+const float ACES_EXPOSURE = 2.3;
+const float A = 0.998;        // Kerr spin a=0.998
+const float CAM_DIST = 9.0;   // Camera orbital distance
+const float ORBIT_SPEED = 0.07;
+const float ELEV_CYCLE = 36.0;
+const float ELEV_LO = 0.05;
+const float ELEV_HI = 0.28;
+const float FOV = 1.05;
+const float STAR_DENSE = 0.978;
+
+float kerr_delta(float r) {
+  return r*r - 2.0*r + A*A;
+}
+
+float kerr_sigma(float r, float ct) {
+  return r*r + A*A*ct*ct;
+}
+
+float kerrISCO() {
+  float Z1 = 1.0 + pow(1.0-A*A, 1.0/3.0) * (pow(1.0+A,1.0/3.0) + pow(1.0-A,1.0/3.0));
+  float Z2 = sqrt(3.0*A*A + Z1*Z1);
+  return 3.0 + Z2 - sqrt((3.0-Z1)*(3.0+Z1+2.0*Z2));
+}
+
+float kerrPhotonR() {
+  return 2.0*(1.0 + cos(2.0/3.0 * acos(-A)));
+}
+
+float kerrShadowR(float camR) {
+  float rph = kerrPhotonR();
+  float b_crit = rph * (rph*rph + A*A - A*sqrt(rph*(rph*rph+A*A-2.0*rph)))
+                      / (rph*(rph-2.0) + A*A*0.5 + 0.001);
+  return abs(b_crit) / camR * 0.92;
+}
+
+vec3 bbody(float T) {
+  float K = 1.0/sqrt(clamp(T/6500.0, 0.01, 3.0));
+  float r = 1.0;
+  float g = clamp(0.390557 * log(K) - 0.63426, 0.0, 1.0);
+  float b = (K < 0.6667) ? 0.0 : clamp(0.54320 - 0.196139*K, 0.0, 1.0);
+  return normalize(vec3(r, g, b)) * 0.95;
+}
+
+vec3 aces_film(vec3 x) {
+  float a = 2.51, b = 0.03, c = 2.43, d = 0.59, e = 0.14;
+  return clamp((x*(a*x+b))/(x*(c*x+d)+e), 0.0, 1.0);
+}
+
+float hash(vec2 p) {
+  return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453);
+}
+
+float fbm3(vec3 p) {
+  float f = 0.5*sin(p.x)*cos(p.y) + 0.3*sin(p.y)*cos(p.z) + 0.2*sin(p.z)*cos(p.x);
+  f += 0.25*sin(2.0*p.x)*cos(2.0*p.y)*0.5;
+  return fract(f);
+}
+
+bool test_shadow(vec2 uv, float shadowR) {
+  float kerrDist = length(uv);
+  float lCompress = 1.0 + A * 0.10 * clamp(-uv.x/shadowR, 0.0, 1.0);
+  kerrDist = length(vec2(uv.x * lCompress, uv.y));
+  return kerrDist < shadowR * 0.972;
+}
+
+vec3 disk_sample(float r, float phi, float t) {
+  float rISCO = kerrISCO();
+  if(r < rISCO || r > 10.0) return vec3(0.0);
+  
+  float T_base = 32000.0 * sqrt(rISCO/r) * pow(r/rISCO, -0.75);
+  float isco_glow = exp(-((r-rISCO)*22.0)*((r-rISCO)*22.0)) * 8.0;
+  float T_obs = clamp(T_base * (1.0 + isco_glow * 0.4), 800.0, 38000.0);
+  
+  float omega = 1.0/(pow(r, 1.5) + A);
+  float phase = phi - omega*t*200.0;
+  
+  float lines = 0.0;
+  lines += pow(sin(phase*52.0)*0.5+0.5, 7.0) * 0.35;
+  lines += pow(sin(phase*96.0)*0.5+0.5, 9.0) * 0.25;
+  lines += pow(sin(phase*145.0)*0.5+0.5, 11.0) * 0.18;
+  lines += pow(sin(phase*210.0)*0.5+0.5, 13.0) * 0.12;
+  
+  float plasma = fbm3(vec3(r*0.3, phase*0.1, t*0.05)) * 0.4;
+  float disk_intensity = clamp(lines * 0.6 + plasma * 0.4, 0.0, 1.0);
+  
+  float bright = (0.72 + 0.28*sin(phase*0.5));
+  vec3 col = bbody(T_obs) * bright;
+  
+  if(r < rISCO + 0.15) {
+    col += vec3(1.0, 0.97, 0.88) * isco_glow * 5.0;
+  }
+  
+  return col * disk_intensity;
+}
+
+vec2 lens_warp(vec2 uv, float shadowR) {
+  float lr = length(uv);
+  vec2 lensDir = normalize(uv + 0.001);
+  
+  float lensStr = shadowR*shadowR / (lr*lr + 0.0001) * 1.9;
+  float lensStr2 = exp(-lr/(shadowR*2.5)) * 0.6;
+  float ringWarp = sin(lr/shadowR*PI*2.0) * exp(-lr/(shadowR*3.0)) * 0.04;
+  
+  return uv + lensDir*(lensStr + lensStr2)*shadowR*0.55 + lensDir*ringWarp;
+}
+
+vec3 background(vec2 uv) {
+  // Rich space gradient
+  vec3 spaceColor = mix(
+    vec3(0.01, 0.02, 0.05),
+    vec3(0.02, 0.015, 0.08),
+    sin(uv.y * 0.5) * 0.5 + 0.5
+  );
+  
+  // Multi-layer nebula with more detail
+  vec3 nebula1 = vec3(0.1, 0.08, 0.2) * fbm3(vec3(uv*0.5, iTime*0.02)) * 0.8;
+  vec3 nebula2 = vec3(0.15, 0.05, 0.1) * fbm3(vec3(uv*0.3 + vec2(5.0, 3.0), iTime*0.01)) * 0.6;
+  vec3 nebula3 = vec3(0.05, 0.12, 0.15) * fbm3(vec3(uv*0.7 - vec2(2.0, 4.0), iTime*0.015)) * 0.5;
+  vec3 nebula = nebula1 + nebula2 + nebula3;
+  
+  vec3 col = spaceColor + nebula * 0.4;
+  
+  // Dense star field with multiple scales
+  vec3 stars = vec3(0.0);
+  
+  // Large bright stars (sparse)
+  vec2 starGrid1 = floor(uv * 20.0);
+  float star1 = hash(starGrid1);
+  if(star1 > 0.92) {
+    vec2 starLocal1 = fract(uv * 20.0);
+    float d1 = length(starLocal1 - 0.5);
+    if(d1 < 0.12) {
+      float twinkle1 = 0.6 + 0.4*sin(iTime*1.5 + star1*20.0);
+      stars += vec3(0.9, 0.92, 1.0) * (1.0 - d1/0.12) * twinkle1 * 1.2;
+    }
+  }
+  
+  // Medium stars (moderate density)
+  vec2 starGrid2 = floor(uv * 60.0);
+  float star2 = hash(starGrid2);
+  if(star2 > 0.88) {
+    vec2 starLocal2 = fract(uv * 60.0);
+    float d2 = length(starLocal2 - 0.5);
+    if(d2 < 0.08) {
+      float twinkle2 = 0.5 + 0.5*sin(iTime*2.3 + star2*15.0);
+      stars += vec3(0.85, 0.88, 0.95) * (1.0 - d2/0.08) * twinkle2;
+    }
+  }
+  
+  // Small numerous stars (high density)
+  vec2 starGrid3 = floor(uv * 120.0);
+  float star3 = hash(starGrid3);
+  if(star3 > STAR_DENSE) {
+    vec2 starLocal3 = fract(uv * 120.0);
+    float d3 = length(starLocal3 - 0.5);
+    if(d3 < 0.05) {
+      float twinkle3 = 0.4 + 0.6*sin(iTime*3.0 + star3*25.0);
+      float colorVar = hash(starGrid3 + vec2(0.5)) * 0.2;
+      vec3 starColor = mix(vec3(0.8, 0.85, 1.0), vec3(1.0, 0.9, 0.8), colorVar);
+      stars += starColor * (1.0 - d3/0.05) * twinkle3 * 0.8;
+    }
+  }
+  
+  col += stars;
+  
+  return col;
+}
+
+void main() {
+  vec2 uv = (gl_FragCoord.xy - iRes*0.5) / min(iRes.x, iRes.y);
+  
+  float az = iTime * ORBIT_SPEED;
+  float elevC = mod(iTime, ELEV_CYCLE);
+  float elev = (elevC < 14.0) ? mix(ELEV_HI, ELEV_LO, elevC/14.0)
+             : (elevC < 26.0) ? ELEV_LO
+             :                  mix(ELEV_LO, ELEV_HI, (elevC-26.0)/10.0);
+  
+  vec3 ro = vec3(
+    CAM_DIST * cos(az) * cos(elev*PI),
+    CAM_DIST * sin(elev*PI),
+    CAM_DIST * sin(az) * cos(elev*PI)
+  );
+  
+  vec3 up = normalize(vec3(-sin(az), 0.0, cos(az)));
+  vec3 forward = normalize(-ro);
+  vec3 right = normalize(cross(forward, up));
+  up = cross(right, forward);
+  
+  float roll = sin(iTime*0.055)*0.05;
+  vec3 ray_local = vec3(uv*FOV, 1.0);
+  vec3 rd = normalize(
+    right * (ray_local.x*cos(roll) - ray_local.z*sin(roll)) +
+    up * ray_local.y +
+    forward * (ray_local.x*sin(roll) + ray_local.z*cos(roll))
+  );
+  
+  vec3 col = vec3(0.0);
+  float shadowR = kerrShadowR(CAM_DIST);
+  
+  float tDisk = -ro.y / rd.y;
+  if(tDisk > 0.1) {
+    vec3 hp = ro + rd * tDisk;
+    float diskR = length(hp.xz);
+    float diskPhi = atan(hp.z, hp.x);
+    
+    if(hp.y > -0.02 && diskR > kerrPhotonR()*0.95) {
+      vec3 disk_col = disk_sample(diskR, diskPhi, iTime);
+      float edge = 1.0 - pow(abs(hp.y)/0.5, 1.5);
+      col += disk_col * edge;
+    }
+  }
+  
+  float bY = -abs(uv.y)*4.8 - shadowR*0.65;
+  if(bY > 0.0 && bY < 0.3) {
+    vec2 secondary_uv = lens_warp(uv, shadowR);
+    float sec_r = length(secondary_uv);
+    float sec_phi = atan(secondary_uv.y, secondary_uv.x);
+    if(sec_r > kerrISCO()*0.85 && sec_r < 8.0) {
+      col += disk_sample(sec_r, sec_phi, iTime) * 0.58;
+    }
+  }
+  
+  float tY = -abs(uv.y)*16.0 - shadowR*1.5;
+  if(tY > 0.0 && tY < 0.15) {
+    vec2 tertiary_uv = lens_warp(uv, shadowR);
+    float ter_r = length(tertiary_uv);
+    float ter_phi = atan(tertiary_uv.y, tertiary_uv.x);
+    if(ter_r > kerrISCO()*0.9 && ter_r < 6.0) {
+      col += disk_sample(ter_r, ter_phi, iTime) * 0.35;
+    }
+  }
+  
+  float kerrDist = length(uv);
+  float lCompress = 1.0 + A * 0.10 * clamp(-uv.x/shadowR, 0.0, 1.0);
+  kerrDist = length(vec2(uv.x * lCompress, uv.y));
+  
+  float rph = kerrPhotonR();
+  float rph_impact = rph / CAM_DIST;
+  
+  float wG_dist = abs(kerrDist - rph_impact*0.95);
+  float wG = exp(-wG_dist*wG_dist / 0.00065) * 1.8 * 12.0;
+  
+  float sG_dist = abs(kerrDist - rph_impact*0.95);
+  float sG = exp(-sG_dist*sG_dist / 0.0000075) * 6.5 * 35.0;
+  
+  float ring_bright = 0.72 + 0.28*sin(atan(uv.y, uv.x)*8.0);
+  col += vec3(1.0, 0.85, 0.1) * (wG + sG*0.8) * ring_bright * 1.5;
+  
+  // Additional golden ring around shadow boundary
+  float shadowBoundary = abs(length(uv) - shadowR);
+  float goldenRingBoundary = exp(-shadowBoundary*shadowBoundary / 0.0008) * 0.8;
+  col += vec3(1.0, 0.90, 0.15) * goldenRingBoundary;
+  
+  float ering = abs(kerrDist - shadowR*2.82);
+  float er = exp(-ering*ering / (shadowR*shadowR*0.0012)) * 0.28;
+  col += vec3(0.7, 0.85, 1.0) * er;
+  
+  float corona_r = kerrPhotonR()/CAM_DIST;
+  float corona = exp(-((kerrDist-corona_r)*10.0)*((kerrDist-corona_r)*10.0)) * 0.18;
+  col += bbody(20000.0) * corona;
+  
+  if(test_shadow(uv, shadowR)) {
+    col = vec3(0.0);
+  } else {
+    vec2 bgUV = lens_warp(uv, shadowR);
+    col += background(bgUV) * (1.0 - min(length(col), 0.3));
+  }
+  
+  float vp = length(uv*1.45);
+  col *= (1.0 - 0.55*pow(vp, 2.36));
+  
+  col *= ACES_EXPOSURE;
+  col = aces_film(col);
+  col = pow(col, vec3(1.0/2.2));
+  
+  gl_FragColor = vec4(col, 1.0);
+}`;
+
+const canvas = document.getElementById('c');
+canvas.width = window.innerWidth;
+canvas.height = window.innerHeight;
+
+const gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
+if (!gl) {
+  alert('WebGL not supported');
+  throw new Error('WebGL context failed');
+}
+
+function mkShader(type, src) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS))
+    throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+
+const prog = gl.createProgram();
+gl.attachShader(prog, mkShader(gl.VERTEX_SHADER, VS));
+gl.attachShader(prog, mkShader(gl.FRAGMENT_SHADER, FS));
+gl.linkProgram(prog);
+gl.useProgram(prog);
+
+const buf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1,1,-1,-1,1,1,1]), gl.STATIC_DRAW);
+const ap = gl.getAttribLocation(prog, 'pos');
+gl.enableVertexAttribArray(ap);
+gl.vertexAttribPointer(ap, 2, gl.FLOAT, false, 0, 0);
+
+const uRes = gl.getUniformLocation(prog, 'iRes');
+const uTime = gl.getUniformLocation(prog, 'iTime');
+gl.uniform2f(uRes, canvas.width, canvas.height);
+
+const t0 = performance.now();
+(function loop() {
+  gl.uniform1f(uTime, (performance.now() - t0) / 1000.0);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  requestAnimationFrame(loop);
+})();
+
+window.addEventListener('resize', () => {
+  canvas.width = window.innerWidth;
+  canvas.height = window.innerHeight;
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.uniform2f(uRes, canvas.width, canvas.height);
+});
+</script>
+</body>
+</html>

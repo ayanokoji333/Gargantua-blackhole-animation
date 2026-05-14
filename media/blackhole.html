@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Black Hole Animation</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { 
+      background: #000; 
+      overflow: hidden; 
+      width: 100vw; 
+      height: 100vh;
+    }
+    canvas { 
+      display: block; 
+      width: 100%;
+      height: 100%;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="c"></canvas>
+  <script>
+    // ===== CONFIGURATION =====
+    const CONFIG = {
+      // Canvas
+      WIDTH:  window.innerWidth,
+      HEIGHT: window.innerHeight,
+      BG_COLOR: '#000005',
+
+      // Black Hole
+      BH_RADIUS: 80,           // px — event horizon radius (pure black)
+      PHOTON_RING_WIDTH: 3,     // px — razor-thin bright ring
+      PHOTON_RING_COLOR: 'rgba(255, 240, 180, 1)',
+
+      // Accretion Disk
+      DISK_INNER_RADIUS: 88,    // just outside photon ring
+      DISK_OUTER_RADIUS: 260,
+      DISK_TILT: 0.38,          // vertical squish (1 = circle, 0 = flat line)
+      DISK_ROTATION_SPEED: 0.0018, // radians/frame
+      DISK_COLOR_INNER: '#ffffff',  // hottest
+      DISK_COLOR_MID:   '#ff8800',  // plasma orange
+      DISK_COLOR_OUTER: '#330011',  // dim red edge
+
+      // Gravitational Lensing Arc (back of disk visible above & below)
+      LENS_ARC_TILT: 0.12,
+      LENS_ARC_BRIGHTNESS: 0.7,
+      LENS_ARC_COLOR: '#ff9944',
+
+      // Bloom
+      BLOOM_PASSES: 3,
+      BLOOM_BLUR_RADIUS: 28,    // px
+      BLOOM_INTENSITY: 0.7,
+
+      // Stars
+      STAR_COUNT: 2200,
+      STAR_TWINKLE_SPEED: 0.02,
+
+      // Lens distortion (Canvas 2D approximation)
+      LENS_DISTORTION_STRENGTH: 1.8,
+    };
+
+    // ===== CANVAS SETUP =====
+    const canvas = document.getElementById('c');
+    const ctx = canvas.getContext('2d');
+    canvas.width = CONFIG.WIDTH;
+    canvas.height = CONFIG.HEIGHT;
+
+    // ===== STAR FIELD GENERATION =====
+    let stars = [];
+    function initStars() {
+      stars = [];
+      for (let i = 0; i < CONFIG.STAR_COUNT; i++) {
+        stars.push({
+          x: Math.random() * canvas.width,
+          y: Math.random() * canvas.height,
+          r: 0.4 + Math.random() * 1.4,
+          alpha: 0.3 + Math.random() * 0.7,
+          twinkleOffset: Math.random() * Math.PI * 2
+        });
+      }
+    }
+
+    // ===== HELPER FUNCTIONS =====
+    function interpolateColor(color1, color2, t) {
+      // Parse hex colors to RGB
+      const c1 = hexToRgb(color1);
+      const c2 = hexToRgb(color2);
+      
+      const r = Math.round(c1.r + (c2.r - c1.r) * t);
+      const g = Math.round(c1.g + (c2.g - c1.g) * t);
+      const b = Math.round(c1.b + (c2.b - c1.b) * t);
+      
+      return `rgb(${r}, ${g}, ${b})`;
+    }
+
+    function hexToRgb(hex) {
+      const result = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(hex);
+      return result ? {
+        r: parseInt(result[1], 16),
+        g: parseInt(result[2], 16),
+        b: parseInt(result[3], 16)
+      } : { r: 255, g: 255, b: 255 };
+    }
+
+    function lerpDiskColor(t, config) {
+      // t: 0 = innermost (white-hot), 1 = outermost (dark red)
+      if (t < 0.3) return interpolateColor('#ffffff', '#ff8800', t / 0.3);
+      if (t < 0.7) return interpolateColor('#ff8800', '#ff3300', (t - 0.3) / 0.4);
+      return interpolateColor('#ff3300', '#220008', (t - 0.7) / 0.3);
+    }
+
+    // ===== DRAWING FUNCTIONS =====
+    function drawStars(ctx, stars, t) {
+      stars.forEach(s => {
+        const a = s.alpha * (0.7 + 0.3 * Math.sin(t * CONFIG.STAR_TWINKLE_SPEED + s.twinkleOffset));
+        ctx.beginPath();
+        ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+        ctx.fillStyle = `rgba(255,255,255,${a})`;
+        ctx.fill();
+      });
+    }
+
+    function drawDisk(ctx, cx, cy, angle, config) {
+      const { DISK_INNER_RADIUS: inner, DISK_OUTER_RADIUS: outer, DISK_TILT: tilt } = config;
+
+      // Draw from outer → inner in thin elliptic rings for gradient effect
+      const steps = 80;
+      for (let i = steps; i >= 0; i--) {
+        const t  = i / steps;                         // 0 = inner, 1 = outer
+        const r  = inner + (outer - inner) * t;
+        const color = lerpDiskColor(t, config);        // see color helper below
+        const alpha = 0.85 - t * 0.5;
+
+        ctx.beginPath();
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.rotate(angle + t * 0.3);                   // differential rotation
+        ctx.scale(1, tilt);
+        ctx.arc(0, 0, r, 0, Math.PI);                 // BOTTOM HALF only (front of disk)
+        ctx.lineWidth = (outer - inner) / steps + 1;
+        ctx.strokeStyle = color.replace('rgb', 'rgba').replace(')', `,${alpha})`);
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    function drawLensedArc(ctx, cx, cy, angle, config) {
+      const { DISK_INNER_RADIUS: inner, DISK_OUTER_RADIUS: outer } = config;
+      const LENS_TILT = 0.10;  // very flat — this arc is nearly a horizontal line
+
+      const steps = 60;
+      for (let i = 0; i < steps; i++) {
+        const t     = i / steps;
+        const r     = inner * 1.05 + (outer * 0.6 - inner * 1.05) * t;
+        const color = lerpDiskColor(t * 0.6, config); // slightly dimmer
+        const alpha = (0.9 - t * 0.6) * config.LENS_ARC_BRIGHTNESS;
+
+        ctx.beginPath();
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.rotate(angle * 0.5);           // lensed arc rotates opposite / slower
+        ctx.scale(1, LENS_TILT);
+        ctx.arc(0, 0, r, Math.PI, 0);    // TOP HALF (lensed back disk)
+        ctx.lineWidth = 2.5;
+        ctx.strokeStyle = color.replace('rgb', 'rgba').replace(')', `,${alpha})`);
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    function drawPhotonRing(ctx, cx, cy, config) {
+      const r = config.BH_RADIUS + config.PHOTON_RING_WIDTH;
+
+      // Outer glow
+      const grd = ctx.createRadialGradient(cx, cy, r - 4, cx, cy, r + 12);
+      grd.addColorStop(0,   'rgba(255, 240, 160, 0.9)');
+      grd.addColorStop(0.4, 'rgba(255, 180, 80,  0.4)');
+      grd.addColorStop(1,   'rgba(255, 100, 20,  0.0)');
+
+      ctx.beginPath();
+      ctx.arc(cx, cy, r + 12, 0, Math.PI * 2);
+      ctx.fillStyle = grd;
+      ctx.fill();
+
+      // Hard bright ring
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.lineWidth = config.PHOTON_RING_WIDTH;
+      ctx.strokeStyle = config.PHOTON_RING_COLOR;
+      ctx.stroke();
+    }
+
+    function drawEventHorizon(ctx, cx, cy, config) {
+      ctx.beginPath();
+      ctx.arc(cx, cy, config.BH_RADIUS, 0, Math.PI * 2);
+      ctx.fillStyle = '#000000';
+      ctx.fill();
+    }
+
+    function applyBloom(ctx, canvas, config) {
+      const offscreen = document.createElement('canvas');
+      offscreen.width  = canvas.width;
+      offscreen.height = canvas.height;
+      const octx = offscreen.getContext('2d');
+
+      for (let i = 0; i < config.BLOOM_PASSES; i++) {
+        octx.clearRect(0, 0, offscreen.width, offscreen.height);
+        octx.filter = `blur(${config.BLOOM_BLUR_RADIUS * (i + 1)}px)`;
+        octx.drawImage(canvas, 0, 0);
+
+        ctx.globalCompositeOperation = 'lighter';
+        ctx.globalAlpha = config.BLOOM_INTENSITY / config.BLOOM_PASSES;
+        ctx.drawImage(offscreen, 0, 0);
+      }
+
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.globalAlpha = 1.0;
+    }
+
+    // ===== ANIMATION LOOP =====
+    let angle = 0;
+    let frame = 0;
+
+    function animate() {
+      const cx = canvas.width  / 2;
+      const cy = canvas.height / 2;
+
+      // Clear
+      ctx.fillStyle = CONFIG.BG_COLOR;
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      // Layers
+      drawStars(ctx, stars, frame);
+      drawLensedArc(ctx, cx, cy, angle, CONFIG);  // back disk (top arc)
+      drawDisk(ctx, cx, cy, angle, CONFIG);        // front disk (bottom arc)
+      drawPhotonRing(ctx, cx, cy, CONFIG);
+      drawEventHorizon(ctx, cx, cy, CONFIG);
+
+      // Bloom on a snapshot
+      applyBloom(ctx, canvas, CONFIG);
+
+      angle += CONFIG.DISK_ROTATION_SPEED;
+      frame++;
+      requestAnimationFrame(animate);
+    }
+
+    // ===== INITIALIZATION =====
+    initStars();
+    animate();
+
+    // Handle window resize
+    window.addEventListener('resize', () => {
+      CONFIG.WIDTH = window.innerWidth;
+      CONFIG.HEIGHT = window.innerHeight;
+      canvas.width = CONFIG.WIDTH;
+      canvas.height = CONFIG.HEIGHT;
+    });
+  </script>
+</body>
+</html>
